@@ -1012,7 +1012,7 @@ func TestClientHeadersMatchApp(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	applyClientHeaders(req, "tok")
+	applyClientHeaders(req, "tok", "")
 
 	for key, want := range map[string]string{
 		"X-Client-Name":         "tinker-mobile",
@@ -1068,7 +1068,8 @@ func TestAccountKeySurvivesTokenRotation(t *testing.T) {
 	if accountKeyFromToken(older) != accountKeyFromToken(newer) {
 		t.Error("刷新令牌后账号标识不应变化")
 	}
-	if accountKeyFromToken(older) != "user-abc" {
+	// 新逻辑给来源加了前缀，避免不同 claim 的同名值相撞。
+	if accountKeyFromToken(older) != "sub:user-abc" {
 		t.Errorf("应从 JWT sub 取账号标识，得到 %q", accountKeyFromToken(older))
 	}
 	// 非 JWT 输入退回整串哈希，仍然稳定。
@@ -1084,7 +1085,7 @@ func TestClientVersionIsNameAndCode(t *testing.T) {
 		t.Fatal("版本与构建号都必须设置")
 	}
 	req, _ := http.NewRequest(http.MethodGet, "https://example.test", nil)
-	applyClientHeaders(req, "")
+	applyClientHeaders(req, "", "")
 	if got := req.Header.Get("X-Client-Version"); got != tinkerAppVersion+"-"+tinkerAppBuild {
 		t.Errorf("X-Client-Version = %q", got)
 	}
@@ -1163,5 +1164,61 @@ func TestProxyTravelsThroughContext(t *testing.T) {
 	}
 	if got := withProxyURL(context.Background(), "  "); proxyFromContext(got) != "" {
 		t.Error("空白代理不应写入 context")
+	}
+}
+
+// TestRegistrationDeviceVariesByEmail covers the signup path.
+//
+// Registration calls carry no token, so there is nothing to derive an identity
+// from. The previous fallback returned the first device in the pool for every
+// caller, which meant every new account registered as the same handset from the
+// same IP — the "duplicate account" fingerprint the server rejects at signup.
+// The address is known at that point, so it seeds the profile instead.
+func TestRegistrationDeviceVariesByEmail(t *testing.T) {
+	profiles := map[string]string{}
+	for _, email := range []string{
+		"a@example.com", "b@example.com", "c@example.com",
+		"d@example.com", "e@example.com", "f@example.com",
+		"g@example.com", "h@example.com",
+	} {
+		req, _ := http.NewRequest(http.MethodPost, "https://example.test/auth/verify", nil)
+		applyClientHeaders(req, "", email)
+		profiles[email] = req.Header.Get("X-Device-Model") + "/" + req.Header.Get("X-OS-Version")
+	}
+
+	distinct := map[string]bool{}
+	for _, v := range profiles {
+		distinct[v] = true
+	}
+	if len(distinct) < 2 {
+		t.Fatalf("8 个邮箱只分到 %d 种设备，注册指纹会完全一致：%v", len(distinct), profiles)
+	}
+
+	// 同一邮箱在两次调用之间必须保持一致（先发码、后验码）。
+	first, _ := http.NewRequest(http.MethodPost, "https://example.test/x", nil)
+	second, _ := http.NewRequest(http.MethodPost, "https://example.test/x", nil)
+	applyClientHeaders(first, "", "same@example.com")
+	applyClientHeaders(second, "", "same@example.com")
+	if first.Header.Get("X-Device-Model") != second.Header.Get("X-Device-Model") {
+		t.Error("同一邮箱两次请求的设备型号不一致")
+	}
+}
+
+// TestAccountIDDrivesDevice: Tinker tokens carry account_id, not sub/user_id.
+// Reading only the latter fell through to hashing the token, which changes on every
+// refresh.
+func TestAccountIDDrivesDevice(t *testing.T) {
+	mk := func(account string, sig string) string {
+		raw, _ := json.Marshal(map[string]any{"exp": 1, "account_id": account})
+		p := base64.RawURLEncoding.EncodeToString(raw)
+		return "h." + p + "." + sig
+	}
+	older := mk("792130", "sig-a")
+	newer := mk("792130", "sig-b")
+	if accountKeyFromToken(older) != accountKeyFromToken(newer) {
+		t.Fatal("刷新 token 后账号标识不应变化")
+	}
+	if got := accountKeyFromToken(older); got != "account:792130" {
+		t.Errorf("应从 account_id 取键，得到 %q", got)
 	}
 }

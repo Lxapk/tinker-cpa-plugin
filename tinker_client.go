@@ -108,7 +108,7 @@ func (c *tinkerClient) doJSON(ctx context.Context, method, path string, body []b
 	// Never let the transport negotiate gzip: the sizes here are small and a
 	// transparent decode failure surfaces as a JSON parse error much later.
 	req.Header.Set("Accept-Encoding", "identity")
-	applyClientHeaders(req, accessToken)
+	applyClientHeaders(req, accessToken, accountHintFromContext(ctx))
 
 	resp, errDo := clientForProxy(proxyFromContext(ctx)).http.Do(req)
 	if errDo != nil {
@@ -163,7 +163,7 @@ func decodeAPIError(status int, raw []byte) *apiError {
 // requestEmailOTP asks Tinker to mail a login code.
 func (c *tinkerClient) requestEmailOTP(ctx context.Context, email string) (time.Time, error) {
 	payload, _ := json.Marshal(map[string]string{"email": email})
-	raw, err := c.doJSON(ctx, http.MethodPost, "/auth/request-email-otp", payload, "")
+	raw, err := c.doJSON(withAccountHint(ctx, email), http.MethodPost, "/auth/request-email-otp", payload, "")
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -187,7 +187,7 @@ func (c *tinkerClient) verifyEmailOTP(ctx context.Context, email, code string) (
 		"email":    email,
 		"code":     code,
 	})
-	raw, err := c.doJSON(ctx, http.MethodPost, "/auth/verify", payload, "")
+	raw, err := c.doJSON(withAccountHint(ctx, email), http.MethodPost, "/auth/verify", payload, "")
 	if err != nil {
 		return nil, err
 	}
@@ -587,7 +587,7 @@ func (c *tinkerClient) uploadImage(ctx context.Context, accessToken string, data
 	}
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 	req.Header.Set("Accept", "application/json")
-	applyClientHeaders(req, accessToken)
+	applyClientHeaders(req, accessToken, accountHintFromContext(ctx))
 
 	resp, errDo := c.http.Do(req)
 	if errDo != nil {
@@ -676,8 +676,16 @@ func (c *tinkerClient) fetchImage(ctx context.Context, rawURL string) ([]byte, s
 //
 // X-Client-Version is "<versionName>-<versionCode>" from the 1.0.18 APK; the app
 // joins the two with a dash and omits either half when null.
-func applyClientHeaders(req *http.Request, accessToken string) {
-	device := deviceProfileFor(accountKeyFromToken(accessToken))
+func applyClientHeaders(req *http.Request, accessToken, accountHint string) {
+	// Registration calls carry no token, so there is nothing to derive an identity
+	// from. Falling back to a fixed profile made every new account register as the
+	//same handset from the same IP — exactly the "duplicate account" fingerprint the
+	// server rejects at signup. The email is known at that point, so use it.
+	key := accountKeyFromToken(accessToken)
+	if key == "" && accountHint != "" {
+		key = "email:" + strings.ToLower(strings.TrimSpace(accountHint))
+	}
+	device := deviceProfileFor(key)
 	req.Header.Set("X-Client-Name", tinkerClientName)
 	req.Header.Set("X-Client-Version", tinkerAppVersion+"-"+tinkerAppBuild)
 	req.Header.Set("X-Platform", "android")
@@ -757,20 +765,48 @@ func accountKeyFromToken(accessToken string) string {
 	if errDecode != nil {
 		return token
 	}
+	// Tinker's tokens carry account_id, not sub/user_id. Reading only the latter two
+	// made every call fall through to hashing the whole token, so a refresh changed
+	// the derived device — a handset that keeps morphing is its own signal.
 	var claims struct {
-		Sub string `json:"sub"`
-		UID string `json:"user_id"`
+		AccountID string `json:"account_id"`
+		Sub       string `json:"sub"`
+		UID       string `json:"user_id"`
 	}
 	if errUnmarshal := json.Unmarshal(payload, &claims); errUnmarshal != nil {
 		return token
 	}
+	if claims.AccountID != "" {
+		return "account:" + claims.AccountID
+	}
 	if claims.UID != "" {
-		return claims.UID
+		return "user:" + claims.UID
 	}
 	if claims.Sub != "" {
-		return claims.Sub
+		return "sub:" + claims.Sub
 	}
 	return token
+}
+
+// accountHintKey keys the address used to derive a device profile before any
+// token exists.
+type accountHintKey struct{}
+
+// withAccountHint attaches the address a registration call is for.
+func withAccountHint(ctx context.Context, hint string) context.Context {
+	if strings.TrimSpace(hint) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, accountHintKey{}, strings.TrimSpace(hint))
+}
+
+// accountHintFromContext returns the address attached by withAccountHint.
+func accountHintFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	value, _ := ctx.Value(accountHintKey{}).(string)
+	return value
 }
 
 // withProxyURL attaches the account's proxy to the context.
